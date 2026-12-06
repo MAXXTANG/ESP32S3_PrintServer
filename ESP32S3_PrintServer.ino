@@ -1,14 +1,14 @@
 // ============================================================
 //  ESP32-S3 WiFi Print Server
-//  讓 Brother HL-1110 透過 WiFi 從 Mac 列印
+//  Share any USB printer over WiFi (Raw Socket / JetDirect)
 //
-//  硬體：ESP32-S3-N16R8（16MB Flash / 8MB PSRAM）
-//  原理：ESP32-S3 USB Host → 印表機
-//        WiFi Raw Socket (Port 9100) ← Mac
-//        mDNS 自動發現 + Web 管理介面 + OTA
+//  Hardware: ESP32-S3-N16R8 (16MB Flash / 8MB PSRAM)
+//  How it works: ESP32-S3 USB Host -> printer
+//                WiFi Raw Socket (port 9100) <- Mac
+//                mDNS discovery + Web UI + OTA
 //
-//  作者：MassTang
-//  日期：2026-05
+//  Author: MassTang
+//  Date:   2026-05
 // ============================================================
 
 #include <WiFi.h>
@@ -22,42 +22,45 @@
 #include "print_server.h"
 #include "web_ui.h"
 
-// --- 全域物件 ---
+// --- Global objects ---
 UsbPrinter   usbPrinter;
 WiFiManager  wifiMgr;
 PrintServer  printSvr(usbPrinter);
 WebUI        webUI(wifiMgr, usbPrinter, printSvr);
 
-// --- USB Host 背景任務 ---
+// --- USB Host background task ---
 TaskHandle_t usbTaskHandle = NULL;
 
 void usbHostTask(void* param) {
-  Serial.println("[Task] USB Host 任務已啟動");
+  Log.println("[Task] USB Host task started");
 
   while (true) {
     usbPrinter.task();
-    vTaskDelay(pdMS_TO_TICKS(10));  // 10ms 間隔
+    vTaskDelay(pdMS_TO_TICKS(10));  // 10ms interval
   }
 }
 
-// --- 設定 mDNS ---
+// --- mDNS setup ---
 void setupMDNS() {
-  if (MDNS.begin(MDNS_HOSTNAME)) {
-    // 廣播 Raw Socket 列印服務
+  String hostStr = wifiMgr.getHostname();  // keep alive: c_str() of a temporary would dangle
+  const char* host = hostStr.c_str();
+  MDNS.end();  // no-op on first start; needed when the hostname changes
+  if (MDNS.begin(host)) {
+    // Advertise the Raw Socket print service
     MDNS.addService("pdl-datastream", "tcp", RAW_SOCKET_PORT);
 
-    // 廣播 HTTP 管理介面
+    // Advertise the HTTP management UI
     MDNS.addService("http", "tcp", WEB_SERVER_PORT);
 
-    Serial.printf("[mDNS] ✓ 已註冊 %s.local\n", MDNS_HOSTNAME);
-    Serial.printf("[mDNS]   列印: socket://%s.local:%d\n", MDNS_HOSTNAME, RAW_SOCKET_PORT);
-    Serial.printf("[mDNS]   管理: http://%s.local\n", MDNS_HOSTNAME);
+    Log.printf("[mDNS] ✓ Registered %s.local\n", host);
+    Log.printf("[mDNS]   Print: socket://%s.local:%d\n", host, RAW_SOCKET_PORT);
+    Log.printf("[mDNS]   Admin: http://%s.local\n", host);
   } else {
-    Serial.println("[mDNS] ✗ 啟動失敗");
+    Log.println("[mDNS] ✗ Failed to start");
   }
 }
 
-// --- 設定 OTA ---
+// --- OTA setup ---
 void setupOTA() {
   ArduinoOTA.setHostname(OTA_HOSTNAME);
 
@@ -68,40 +71,40 @@ void setupOTA() {
   ArduinoOTA.onStart([]() {
     String type = (ArduinoOTA.getCommand() == U_FLASH)
                   ? "sketch" : "filesystem";
-    Serial.printf("[OTA] 開始更新 %s\n", type.c_str());
+    Log.printf("[OTA] Starting update: %s\n", type.c_str());
   });
 
   ArduinoOTA.onEnd([]() {
-    Serial.println("\n[OTA] 更新完成！");
+    Log.println("\n[OTA] Update complete!");
   });
 
   ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
-    Serial.printf("[OTA] 進度: %u%%\r", (progress / (total / 100)));
+    Log.printf("[OTA] Progress: %u%%\r", (progress / (total / 100)));
   });
 
   ArduinoOTA.onError([](ota_error_t error) {
-    Serial.printf("[OTA] 錯誤 [%u]: ", error);
+    Log.printf("[OTA] Error [%u]: ", error);
     switch (error) {
-      case OTA_AUTH_ERROR:    Serial.println("認證失敗"); break;
-      case OTA_BEGIN_ERROR:   Serial.println("開始失敗"); break;
-      case OTA_CONNECT_ERROR: Serial.println("連線失敗"); break;
-      case OTA_RECEIVE_ERROR: Serial.println("接收失敗"); break;
-      case OTA_END_ERROR:     Serial.println("結束失敗"); break;
+      case OTA_AUTH_ERROR:    Log.println("Auth failed"); break;
+      case OTA_BEGIN_ERROR:   Log.println("Begin failed"); break;
+      case OTA_CONNECT_ERROR: Log.println("Connect failed"); break;
+      case OTA_RECEIVE_ERROR: Log.println("Receive failed"); break;
+      case OTA_END_ERROR:     Log.println("End failed"); break;
     }
   });
 
   ArduinoOTA.begin();
-  Serial.println("[OTA] ✓ OTA 更新已啟用");
+  Log.println("[OTA] ✓ OTA updates enabled");
 }
 
-// --- LED 狀態指示 ---
+// --- LED status ---
 void setLED(int mode) {
   switch (mode) {
     case LED_WIFI_OK:
       digitalWrite(LED_PIN, HIGH);
       break;
     case LED_PRINTING:
-      // 閃爍效果在 loop 中處理
+      // Blinking is handled in loop()
       break;
     case LED_ERROR:
       digitalWrite(LED_PIN, LOW);
@@ -114,29 +117,38 @@ void setLED(int mode) {
 // ============================================================
 void setup() {
   Serial.begin(115200);
+  Log.begin();  // from here on all output is also available over the network
   delay(1000);
 
-  Serial.println();
-  Serial.println("╔══════════════════════════════════════╗");
-  Serial.println("║   ESP32-S3 WiFi Print Server v1.0   ║");
-  Serial.println("║   Brother HL-1110                    ║");
-  Serial.println("╚══════════════════════════════════════╝");
-  Serial.println();
+  Log.println();
+  Log.println("╔══════════════════════════════════════╗");
+  Log.printf("║   ESP32-S3 WiFi Print Server v%-5s ║\n", FW_VERSION);
+  Log.println("║   USB printer -> WiFi bridge        ║");
+  Log.println("╚══════════════════════════════════════╝");
+  Log.println();
+
+  // Why did we (re)boot? A brownout here points at a weak USB power source.
+  {
+    esp_reset_reason_t rr = esp_reset_reason();
+    const char* names[] = {"unknown","power-on","external pin","software","panic/exception","interrupt WDT",
+                           "task WDT","other WDT","deep sleep","BROWNOUT","SDIO","USB","JTAG","eFuse","power glitch","CPU lock-up"};
+    Log.printf("[SYS] Reset reason: %s (%d)\n", (int)rr < 16 ? names[(int)rr] : "?", (int)rr);
+  }
 
   // LED
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, LOW);
 
-  // 顯示記憶體資訊
-  Serial.printf("[SYS] Free Heap:  %d KB\n", ESP.getFreeHeap() / 1024);
-  Serial.printf("[SYS] Free PSRAM: %d KB\n", ESP.getFreePsram() / 1024);
-  Serial.printf("[SYS] Flash Size: %d MB\n", ESP.getFlashChipSize() / (1024 * 1024));
-  Serial.println();
+  // Memory info
+  Log.printf("[SYS] Free Heap:  %d KB\n", ESP.getFreeHeap() / 1024);
+  Log.printf("[SYS] Free PSRAM: %d KB\n", ESP.getFreePsram() / 1024);
+  Log.printf("[SYS] Flash Size: %d MB\n", ESP.getFlashChipSize() / (1024 * 1024));
+  Log.println();
 
-  // 1. 初始化 USB Host
-  Serial.println("=== 初始化 USB Host ===");
+  // 1. Initialize USB Host
+  Log.println("=== Initializing USB Host ===");
   if (usbPrinter.begin()) {
-    // 在核心 1 上建立 USB Host 背景任務
+    // Create the USB Host background task on core 1
     xTaskCreatePinnedToCore(
       usbHostTask,
       "usb_host",
@@ -144,54 +156,55 @@ void setup() {
       NULL,
       USB_HOST_TASK_PRIORITY,
       &usbTaskHandle,
-      1  // 核心 1
+      1  // core 1
     );
   } else {
-    Serial.println("[USB] ✗ USB Host 初始化失敗！請檢查接線");
+    Log.println("[USB] ✗ USB Host init failed! Check the wiring");
   }
-  Serial.println();
+  Log.println();
 
-  // 2. 初始化 WiFi
-  Serial.println("=== 初始化 WiFi ===");
+  // 2. Initialize WiFi
+  Log.println("=== Initializing WiFi ===");
   wifiMgr.begin();
-  Serial.println();
+  Log.println();
 
-  // 3. 如果 WiFi 已連線，啟動網路服務
-  if (wifiMgr.isConnected()) {
-    setupMDNS();
-    setupOTA();
-  }
+  Log.startServer();  // network log viewer (works in STA and AP mode)
 
-  // 4. 啟動列印伺服器
-  Serial.println("=== 初始化列印伺服器 ===");
+  // 3. Network services (mDNS/OTA) start from loop() once WiFi is connected
+  //    (so they also work after WiFi is configured through the Web UI)
+
+  // 4. Start the print server
+  Log.println("=== Initializing print server ===");
   printSvr.begin();
-  Serial.println();
+  Log.println();
 
-  // 5. 啟動 Web 管理介面
-  Serial.println("=== 初始化 Web 管理介面 ===");
+  // 5. Start the Web UI
+  Log.println("=== Initializing Web UI ===");
   webUI.begin();
-  Serial.println();
+  Log.println();
 
-  // 6. 啟動看門狗
-  esp_task_wdt_config_t wdtConfig = {
-    .timeout_ms = WDT_TIMEOUT_SEC * 1000,
-    .idle_core_mask = (1 << 0),  // 監控核心 0
-    .trigger_panic = true,
-  };
-  esp_task_wdt_init(&wdtConfig);
-  esp_task_wdt_add(NULL);
-
-  // 完成
-  Serial.println("════════════════════════════════════════");
-  Serial.println("  系統就緒！");
-  if (wifiMgr.isConnected()) {
-    Serial.printf("  列印位址: socket://%s:%d\n", wifiMgr.getIP().c_str(), RAW_SOCKET_PORT);
-    Serial.printf("  管理介面: http://%s.local\n", MDNS_HOSTNAME);
-  } else {
-    Serial.printf("  請連線 WiFi '%s' 進行設定\n", AP_SSID);
-    Serial.printf("  設定頁面: http://%s\n", wifiMgr.getIP().c_str());
+  // 6. Start the watchdog. The Arduino core may already have initialized the
+  //    task watchdog, in which case esp_task_wdt_init() fails: reconfigure instead.
+  esp_task_wdt_config_t wdtConfig = {};
+  wdtConfig.timeout_ms = WDT_TIMEOUT_SEC * 1000;
+  wdtConfig.idle_core_mask = 0;   // only watch the Arduino loop task
+  wdtConfig.trigger_panic = true;
+  if (esp_task_wdt_reconfigure(&wdtConfig) != ESP_OK) {
+    esp_task_wdt_init(&wdtConfig);
   }
-  Serial.println("════════════════════════════════════════");
+  esp_task_wdt_add(NULL);  // harmless if the loop task is already subscribed
+
+  // Done
+  Log.println("════════════════════════════════════════");
+  Log.println("  System ready!");
+  if (wifiMgr.isConnected()) {
+    Log.printf("  Print address: socket://%s:%d\n", wifiMgr.getIP().c_str(), RAW_SOCKET_PORT);
+    Log.printf("  Web UI: http://%s.local\n", wifiMgr.getHostname().c_str());
+  } else {
+    Log.printf("  Connect to WiFi '%s' to set up\n", AP_SSID);
+    Log.printf("  Setup page: http://%s\n", wifiMgr.getIP().c_str());
+  }
+  Log.println("════════════════════════════════════════");
 
   setLED(wifiMgr.isConnected() ? LED_WIFI_OK : LED_ERROR);
 }
@@ -200,32 +213,50 @@ void setup() {
 //  loop()
 // ============================================================
 void loop() {
-  // 餵看門狗
+  // Feed the watchdog
   esp_task_wdt_reset();
 
-  // WiFi 管理（自動重連）
+  // WiFi management (auto-reconnect)
   wifiMgr.task();
 
-  // 列印伺服器
+  // Network log viewer
+  Log.task();
+
+  // Print server
   printSvr.task();
 
-  // Web 管理介面
+  // Web UI
   webUI.task();
 
-  // OTA 更新檢查
+  // Start mDNS + OTA once WiFi is up (retried if WiFi comes up later)
+  static bool netServicesStarted = false;
   if (wifiMgr.isConnected()) {
+    if (!netServicesStarted) {
+      netServicesStarted = true;
+      setupMDNS();
+      setupOTA();
+      setLED(LED_WIFI_OK);
+    }
     ArduinoOTA.handle();
+
+    // Hostname changed from the Web UI: re-announce over mDNS
+    if (wifiMgr.takeHostnameChanged()) setupMDNS();
   }
 
-  // LED 閃爍（列印中）
+  // Blink the LED while printing, restore the idle state afterwards
   static unsigned long lastBlink = 0;
-  if (printSvr.getCurrentJob().active) {
+  static bool wasPrinting = false;
+  bool printing = printSvr.getCurrentJob().active;
+  if (printing) {
     if (millis() - lastBlink > 200) {
       lastBlink = millis();
       digitalWrite(LED_PIN, !digitalRead(LED_PIN));
     }
+  } else if (wasPrinting) {
+    setLED(wifiMgr.isConnected() ? LED_WIFI_OK : LED_ERROR);
   }
+  wasPrinting = printing;
 
-  // 短暫延遲，避免 CPU 全速空轉
+  // Short delay so the CPU doesn't spin flat out
   delay(1);
 }

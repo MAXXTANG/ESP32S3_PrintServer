@@ -1,4 +1,29 @@
 #include "wifi_manager.h"
+#include <esp_task_wdt.h>
+
+String jsonEscape(const String& in) {
+  String out;
+  out.reserve(in.length() + 8);
+  for (size_t i = 0; i < in.length(); i++) {
+    char c = in[i];
+    switch (c) {
+      case '"':  out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n";  break;
+      case '\r': out += "\\r";  break;
+      case '\t': out += "\\t";  break;
+      default:
+        if ((uint8_t)c < 0x20) {
+          char buf[8];
+          snprintf(buf, sizeof(buf), "\\u%04x", c);
+          out += buf;
+        } else {
+          out += c;
+        }
+    }
+  }
+  return out;
+}
 
 WiFiManager::WiFiManager()
   : _mode(WSTATE_NONE), _lastReconnectAttempt(0) {}
@@ -6,16 +31,16 @@ WiFiManager::WiFiManager()
 void WiFiManager::begin() {
   _hostname = MDNS_HOSTNAME;
 
-  // 從 NVS 讀取已儲存的認證
+  // Load saved credentials from NVS
   if (_loadCredentials() && _ssid.length() > 0) {
-    Serial.printf("[WiFi] 嘗試連線到 '%s'...\n", _ssid.c_str());
+    Log.printf("[WiFi] Connecting to '%s'...\n", _ssid.c_str());
     if (_connectStation()) {
-      Serial.printf("[WiFi] ✓ 已連線！IP: %s\n", getIP().c_str());
+      Log.printf("[WiFi] ✓ Connected! IP: %s\n", getIP().c_str());
       return;
     }
-    Serial.println("[WiFi] ✗ 連線失敗，切換到 AP 設定模式");
+    Log.println("[WiFi] ✗ Connection failed, switching to AP setup mode");
   } else {
-    Serial.println("[WiFi] 尚未設定 WiFi，啟動 AP 設定模式");
+    Log.println("[WiFi] WiFi not configured, starting AP setup mode");
   }
 
   _startAP();
@@ -26,28 +51,32 @@ void WiFiManager::task() {
     unsigned long now = millis();
     if (now - _lastReconnectAttempt > RECONNECT_INTERVAL) {
       _lastReconnectAttempt = now;
-      Serial.println("[WiFi] 連線中斷，嘗試重連...");
+      Log.println("[WiFi] Connection lost, reconnecting...");
       WiFi.reconnect();
     }
   }
 }
 
 bool WiFiManager::setCredentials(const String& ssid, const String& password) {
+  String oldSsid = _ssid;
+  String oldPass = _password;
   _ssid = ssid;
   _password = password;
-  _saveCredentials();
 
-  Serial.printf("[WiFi] 已儲存新認證，嘗試連線到 '%s'...\n", _ssid.c_str());
+  Log.printf("[WiFi] Trying new credentials for '%s'...\n", _ssid.c_str());
 
-  // 停止 AP
+  // Stop the AP while we try the station connection
   WiFi.softAPdisconnect(true);
 
   if (_connectStation()) {
-    Serial.printf("[WiFi] ✓ 已連線！IP: %s\n", getIP().c_str());
+    _saveCredentials();  // only persist credentials that actually work
+    Log.printf("[WiFi] ✓ Connected! IP: %s\n", getIP().c_str());
     return true;
   }
 
-  Serial.println("[WiFi] ✗ 連線失敗，恢復 AP 模式");
+  Log.println("[WiFi] ✗ Connection failed, restoring AP mode");
+  _ssid = oldSsid;
+  _password = oldPass;
   _startAP();
   return false;
 }
@@ -62,13 +91,13 @@ String WiFiManager::getIP() const {
 }
 
 String WiFiManager::scanNetworks() {
-  Serial.println("[WiFi] 掃描網路中...");
+  Log.println("[WiFi] Scanning networks...");
   int n = WiFi.scanNetworks();
 
   String json = "[";
   for (int i = 0; i < n; i++) {
     if (i > 0) json += ",";
-    json += "{\"ssid\":\"" + WiFi.SSID(i) + "\",";
+    json += "{\"ssid\":\"" + jsonEscape(WiFi.SSID(i)) + "\",";
     json += "\"rssi\":" + String(WiFi.RSSI(i)) + ",";
     json += "\"secure\":" + String(WiFi.encryptionType(i) != WIFI_AUTH_OPEN ? "true" : "false") + "}";
   }
@@ -76,6 +105,27 @@ String WiFiManager::scanNetworks() {
 
   WiFi.scanDelete();
   return json;
+}
+
+bool WiFiManager::setHostname(const String& nameIn) {
+  String name = nameIn;
+  name.trim();
+  name.toLowerCase();
+  if (name.length() < 1 || name.length() > 32) return false;
+  if (name[0] == '-' || name[name.length() - 1] == '-') return false;
+  for (size_t i = 0; i < name.length(); i++) {
+    char c = name[i];
+    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return false;
+  }
+  if (name == _hostname) return true;
+
+  _hostname = name;
+  _prefs.begin(NVS_NAMESPACE, false);
+  _prefs.putString(NVS_KEY_HOSTNAME, _hostname);
+  _prefs.end();
+  _hostnameChanged = true;
+  Log.printf("[WiFi] Hostname set to '%s'\n", _hostname.c_str());
+  return true;
 }
 
 void WiFiManager::reconnect() {
@@ -87,11 +137,15 @@ void WiFiManager::reconnect() {
 }
 
 bool WiFiManager::_loadCredentials() {
-  _prefs.begin(NVS_NAMESPACE, true);  // 唯讀
-  _ssid = _prefs.getString(NVS_KEY_SSID, "");
-  _password = _prefs.getString(NVS_KEY_PASS, "");
-  _hostname = _prefs.getString(NVS_KEY_HOSTNAME, MDNS_HOSTNAME);
+  _prefs.begin(NVS_NAMESPACE, false);  // read-write: read-only open fails if the namespace doesn't exist yet
+  // Check isKey() first so a fresh device doesn't log NVS NOT_FOUND errors
+  _ssid = _prefs.isKey(NVS_KEY_SSID) ? _prefs.getString(NVS_KEY_SSID, "") : String("");
+  _password = _prefs.isKey(NVS_KEY_PASS) ? _prefs.getString(NVS_KEY_PASS, "") : String("");
+  _hostname = _prefs.isKey(NVS_KEY_HOSTNAME) ? _prefs.getString(NVS_KEY_HOSTNAME, MDNS_HOSTNAME) : String(MDNS_HOSTNAME);
   _prefs.end();
+
+  // Migrate the old project-specific default name to the generic one
+  if (_hostname == "hl1110") _hostname = MDNS_HOSTNAME;
 
   return _ssid.length() > 0;
 }
@@ -102,7 +156,7 @@ void WiFiManager::_saveCredentials() {
   _prefs.putString(NVS_KEY_PASS, _password);
   _prefs.putString(NVS_KEY_HOSTNAME, _hostname);
   _prefs.end();
-  Serial.println("[WiFi] 認證已儲存到 NVS");
+  Log.println("[WiFi] Credentials saved to NVS");
 }
 
 bool WiFiManager::_connectStation() {
@@ -110,13 +164,14 @@ bool WiFiManager::_connectStation() {
   WiFi.setHostname(_hostname.c_str());
   WiFi.begin(_ssid.c_str(), _password.c_str());
 
-  // 等待連線，最多 15 秒
+  // Wait up to 15 seconds for the connection, feeding the watchdog
   int retries = 30;
   while (WiFi.status() != WL_CONNECTED && retries-- > 0) {
     delay(500);
-    Serial.print(".");
+    Log.print(".");
+    if (esp_task_wdt_status(NULL) == ESP_OK) esp_task_wdt_reset();  // only if subscribed
   }
-  Serial.println();
+  Log.println();
 
   if (WiFi.status() == WL_CONNECTED) {
     _mode = WSTATE_STATION;
@@ -132,8 +187,8 @@ void WiFiManager::_startAP() {
   WiFi.softAP(AP_SSID, AP_PASSWORD);
   _mode = WSTATE_AP_SETUP;
 
-  Serial.printf("[WiFi] AP 模式已啟動\n");
-  Serial.printf("[WiFi] SSID: %s\n", AP_SSID);
-  Serial.printf("[WiFi] 密碼: %s\n", AP_PASSWORD);
-  Serial.printf("[WiFi] 設定頁面: http://%s\n", WiFi.softAPIP().toString().c_str());
+  Log.println("[WiFi] AP mode started");
+  Log.printf("[WiFi] SSID: %s\n", AP_SSID);
+  Log.printf("[WiFi] Password: %s\n", AP_PASSWORD);
+  Log.printf("[WiFi] Setup page: http://%s\n", WiFi.softAPIP().toString().c_str());
 }

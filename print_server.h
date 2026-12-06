@@ -6,7 +6,7 @@
 #include "usb_printer.h"
 #include "config.h"
 
-// 列印工作狀態
+// Print job state
 struct PrintJob {
   bool active;
   size_t bytesReceived;
@@ -19,13 +19,13 @@ class PrintServer {
 public:
   PrintServer(UsbPrinter& printer);
 
-  // 啟動 Raw Socket 伺服器（Port 9100）
+  // Start the Raw Socket server (port 9100)
   bool begin();
 
-  // 主迴圈處理
+  // Main loop handler
   void task();
 
-  // 取得目前列印工作資訊
+  // Current job info
   PrintJob getCurrentJob() const { return _currentJob; }
   uint32_t getTotalJobs() const { return _totalJobs; }
   uint32_t getTotalBytes() const { return _totalBytes; }
@@ -39,11 +39,12 @@ private:
   uint32_t _totalJobs;
   uint32_t _totalBytes;
 
-  // PSRAM 緩衝區
+  // PSRAM buffer
   uint8_t* _buffer;
   size_t _bufferSize;
 
   void _handleClient();
+  void _finishJob();
 };
 
 #endif // PRINT_SERVER_H

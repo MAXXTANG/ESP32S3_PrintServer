@@ -2,7 +2,6 @@
 
 Turn a USB-only printer into a wireless network printer using an ESP32-S3 dev board.
 
-> 用一塊 ESP32-S3 開發板，讓只有 USB 的印表機變成 WiFi 無線印表機。
 
 <p align="center">
   <img src="images/setup.jpg" width="600" alt="ESP32-S3 connected to Brother HL-1110">
@@ -29,7 +28,10 @@ Originally built for the **Brother HL-1110**, but should work with any USB print
 - **Raw Socket (Port 9100)** — JetDirect/AppSocket protocol, works natively with macOS, Windows, and Linux
 - **Web Management UI** — Dark-themed dashboard to monitor printer status, configure WiFi, and restart the device
 - **Auto WiFi Setup** — Boots into AP mode on first run; connect and configure via browser
-- **mDNS Discovery** — Access via `hl1110.local` instead of memorizing IP addresses
+- **mDNS Discovery** — Access via `print-server.local` instead of memorizing IP addresses
+- **Network Debug Log** — Serial output mirrored to the web UI and to `nc <host> 23`
+- **Web Firmware Update** — Upload a `.bin` from the web UI
+- **Configurable Hostname** — Change the `.local` name in the web UI
 - **OTA Updates** — Update firmware wirelessly from Arduino IDE
 - **PSRAM Buffer** — 512KB print buffer in PSRAM handles large print jobs
 - **Auto Reconnect** — Automatically reconnects to WiFi if connection drops
@@ -98,8 +100,8 @@ Download [Arduino IDE 2.x](https://www.arduino.cc/en/software) and install the E
 3. Open Serial Monitor (115200 baud) — you should see:
    ```
    [USB] VID: 0x04F9, PID: 0x002D
-   [USB] Manufacturer: Brother
-   [USB] Product: HL-1110 series
+   [USB] Manufacturer: <vendor>
+   [USB] Product: <model>
    [USB] ✓ Printer ready
    ```
 
@@ -121,10 +123,10 @@ Download [Arduino IDE 2.x](https://www.arduino.cc/en/software) and install the E
 | Field | Value |
 |-------|-------|
 | Protocol | HP Jetdirect - Socket |
-| Address | `hl1110.local` or the ESP32's IP address |
+| Address | `print-server.local` or the ESP32's IP address |
 | Queue | (leave empty) |
-| Name | Brother HL-1110 WiFi |
-| Use | Select Brother HL-1110 driver |
+| Name | Network Printer |
+| Use | Select the driver for your printer model |
 
 5. Click **Add** — done!
 
@@ -141,7 +143,7 @@ Download [Arduino IDE 2.x](https://www.arduino.cc/en/software) and install the E
 
 ## Web Management UI
 
-Access the dashboard at `http://hl1110.local` (or the ESP32's IP address):
+Access the dashboard at `http://print-server.local` (or the ESP32's IP address):
 
 - **Printer Status** — Connected/Disconnected, model info, active print job progress
 - **WiFi Config** — Scan and connect to networks, signal strength
@@ -221,7 +223,7 @@ Edit `config.h` to customize:
 |----------|---------|-------------|
 | `AP_SSID` | `PrintServer-Setup` | AP mode network name |
 | `AP_PASSWORD` | `12345678` | AP mode password |
-| `MDNS_HOSTNAME` | `hl1110` | mDNS hostname (access via `<name>.local`) |
+| `MDNS_HOSTNAME` | `print-server` | mDNS hostname (access via `<name>.local`) |
 | `RAW_SOCKET_PORT` | `9100` | Print server port |
 | `PRINT_BUFFER_SIZE` | `512 * 1024` | Print buffer size (in PSRAM) |
 | `LED_PIN` | `2` | Status LED GPIO pin |
