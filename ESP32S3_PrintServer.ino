@@ -121,10 +121,7 @@ void setup() {
   delay(1000);
 
   Log.println();
-  Log.println("╔══════════════════════════════════════╗");
-  Log.printf("║   ESP32-S3 WiFi Print Server v%-5s ║\n", FW_VERSION);
-  Log.println("║   USB printer -> WiFi bridge        ║");
-  Log.println("╚══════════════════════════════════════╝");
+  Log.printf("=== ESP32-S3 WiFi Print Server v%s ===\n", FW_VERSION);
   Log.println();
 
   // Why did we (re)boot? A brownout here points at a weak USB power source.

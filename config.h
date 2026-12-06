@@ -17,7 +17,11 @@
 #define AP_PASSWORD   "12345678"
 
 // --- Print server ---
-#define FW_VERSION         "1.2.3"
+// Firmware version. Hand builds use this internal version; release builds from
+// CI override it with the git tag (-DFW_VERSION="<tag without the v>").
+#ifndef FW_VERSION
+#define FW_VERSION         "1.2.3-dev"
+#endif
 #define PRINTER_NAME       "USB_Print_Server"
 #define RAW_SOCKET_PORT    9100    // JetDirect / AppSocket port
 #define WEB_SERVER_PORT    80      // Web UI port

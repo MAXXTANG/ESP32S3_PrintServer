@@ -232,13 +232,13 @@ Edit `config.h` to customize:
 
 ## Releases
 
-Pushing a tag `vX.Y.Z` (it must match `FW_VERSION` in `config.h`) builds the firmware in GitHub Actions and publishes a release with two files:
+Pushing a version tag (`vX.Y`, `vX.YZ`, `vX.Y.Z`) builds the firmware in GitHub Actions and publishes a release with two files. The tag (without the `v`) becomes the firmware version shown in the web UI and logs. Builds you make by hand keep the internal version from `config.h` (`FW_VERSION`, e.g. `1.2.3-dev`).
 
-- `print-server-vX.Y.Z-update.bin` — upload in the web UI (*Firmware Update*) to upgrade a running device
-- `print-server-vX.Y.Z-full.bin` — first install / recovery: `esptool.py --chip esp32s3 write_flash 0x0 <file>`
+- `print-server-<tag>-update.bin` — upload in the web UI (*Firmware Update*) to upgrade a running device
+- `print-server-<tag>-full.bin` — first install / recovery: `esptool.py --chip esp32s3 write_flash 0x0 <file>`
 
 ```bash
-git tag v1.2.4 && git push origin v1.2.4
+git tag v1.05 && git push origin v1.05
 ```
 
 ## License

@@ -396,7 +396,7 @@ String WebUI::_generatePage() {
     </div>
 
     <div class="footer">
-      ESP32-S3 WiFi Print Server v1.0
+      ESP32-S3 WiFi Print Server v%FW_VERSION%
     </div>
   </div>
 
@@ -630,5 +630,6 @@ String WebUI::_generatePage() {
 </html>
 )rawliteral";
 
+  html.replace("%FW_VERSION%", FW_VERSION);
   return html;
 }
