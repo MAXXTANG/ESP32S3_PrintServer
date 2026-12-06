@@ -10,40 +10,42 @@ PrintServer::PrintServer(UsbPrinter& printer)
 }
 
 bool PrintServer::begin() {
-  // 在 PSRAM 中配置列印緩衝區
+  // Allocate the print buffer in PSRAM
   _bufferSize = PRINT_BUFFER_SIZE;
   _buffer = (uint8_t*)ps_malloc(_bufferSize);
 
   if (_buffer == nullptr) {
-    // 如果 PSRAM 不可用，使用較小的 heap 緩衝區
+    // PSRAM unavailable: fall back to a small heap buffer
     _bufferSize = 8192;
     _buffer = (uint8_t*)malloc(_bufferSize);
-    Serial.println("[Print] ⚠ PSRAM 不可用，使用 8KB 緩衝區");
+    Log.println("[Print] ⚠ PSRAM unavailable, using an 8KB buffer");
   } else {
-    Serial.printf("[Print] ✓ 已在 PSRAM 配置 %dKB 緩衝區\n", _bufferSize / 1024);
+    Log.printf("[Print] ✓ Allocated %dKB buffer in PSRAM\n", (int)(_bufferSize / 1024));
   }
 
   if (_buffer == nullptr) {
-    Serial.println("[Print] ✗ 無法配置緩衝區！");
+    Log.println("[Print] ✗ Failed to allocate buffer!");
     return false;
   }
 
   _server.begin();
   _server.setNoDelay(true);
-  Serial.printf("[Print] ✓ Raw Socket 伺服器已啟動，埠: %d\n", RAW_SOCKET_PORT);
+  Log.printf("[Print] ✓ Raw Socket server started on port %d\n", RAW_SOCKET_PORT);
   return true;
 }
 
 void PrintServer::task() {
-  // 檢查是否有新的連線
+  // New incoming connection?
   if (_server.hasClient()) {
     if (_client && _client.connected()) {
-      // 已有列印工作在進行，拒絕新連線
+      // A job is already in progress, reject the newcomer
       WiFiClient rejected = _server.accept();
-      Serial.printf("[Print] 拒絕來自 %s 的連線（印表機忙碌中）\n",
+      Log.printf("[Print] Rejected connection from %s (printer busy)\n",
                     rejected.remoteIP().toString().c_str());
       rejected.stop();
     } else {
+      // Finish bookkeeping for a previous job whose client already vanished
+      if (_currentJob.active) _finishJob();
       _client = _server.accept();
       if (_client) {
         _currentJob = {
@@ -52,66 +54,73 @@ void PrintServer::task() {
           millis(),
           _client.remoteIP().toString()
         };
-        Serial.printf("[Print] ← 新列印工作，來自 %s\n", _currentJob.clientIP.c_str());
+        Log.printf("[Print] ← New print job from %s\n", _currentJob.clientIP.c_str());
       }
     }
   }
 
-  // 處理進行中的列印工作
+  // Service the active job
   if (_client && _client.connected()) {
     _handleClient();
   } else if (_currentJob.active) {
-    // 客戶端已斷開，工作完成
-    unsigned long elapsed = millis() - _currentJob.startTime;
-    Serial.printf("[Print] ✓ 列印工作完成: %d bytes, 耗時 %lums\n",
-                  _currentJob.bytesReceived, elapsed);
-    _totalJobs++;
-    _totalBytes += _currentJob.bytesReceived;
-    _currentJob.active = false;
-    _client.stop();
+    // Drain any data that arrived right before the client closed
+    if (_client && _client.available()) {
+      _handleClient();
+    } else {
+      _finishJob();
+    }
   }
+}
+
+void PrintServer::_finishJob() {
+  unsigned long elapsed = millis() - _currentJob.startTime;
+  Log.printf("[Print] ✓ Job finished: %u bytes received, %u sent, took %lums\n",
+                (unsigned)_currentJob.bytesReceived, (unsigned)_currentJob.bytesSent, elapsed);
+  _totalJobs++;
+  _totalBytes += _currentJob.bytesReceived;
+  _currentJob.active = false;
+  _client.stop();
 }
 
 void PrintServer::_handleClient() {
   if (!_client.available()) return;
 
-  // 檢查印表機是否就緒
-  if (!_printer.isReady() && !_printer.isConnected()) {
-    Serial.println("[Print] ✗ 印表機未連接，丟棄資料");
-    // 讀取並丟棄資料
+  // Is a printer attached at all? (BUSY/READY both count as attached)
+  if (!_printer.isConnected()) {
+    Log.println("[Print] ✗ Printer not connected, discarding data");
     while (_client.available()) {
-      _client.read(_buffer, min((size_t)_client.available(), _bufferSize));
+      int n = _client.read(_buffer, min((size_t)_client.available(), _bufferSize));
+      if (n <= 0) break;
+      _currentJob.bytesReceived += n;
     }
     return;
   }
 
-  // 讀取資料並轉發到印表機
+  // Read data and forward it to the printer
   while (_client.available()) {
     size_t available = _client.available();
     size_t toRead = min(available, _bufferSize);
-    size_t bytesRead = _client.read(_buffer, toRead);
+    int bytesRead = _client.read(_buffer, toRead);
+    if (bytesRead <= 0) break;
 
-    if (bytesRead > 0) {
-      _currentJob.bytesReceived += bytesRead;
+    _currentJob.bytesReceived += bytesRead;
 
-      // 傳送到 USB 印表機
-      int sent = _printer.sendData(_buffer, bytesRead);
-      if (sent > 0) {
-        _currentJob.bytesSent += sent;
-      } else {
-        Serial.printf("[Print] ⚠ USB 傳送失敗，已接收 %d bytes\n",
-                      _currentJob.bytesReceived);
-      }
-
-      // 每 100KB 報告一次進度
-      if (_currentJob.bytesReceived % (100 * 1024) < bytesRead) {
-        Serial.printf("[Print] 進度: %dKB 接收 / %dKB 已送\n",
-                      _currentJob.bytesReceived / 1024,
-                      _currentJob.bytesSent / 1024);
-      }
+    // Send to the USB printer (blocks until the printer has accepted it all)
+    int sent = _printer.sendData(_buffer, bytesRead);
+    if (sent > 0) _currentJob.bytesSent += sent;
+    if (sent < bytesRead) {
+      Log.printf("[Print] ⚠ USB send incomplete (%d of %d bytes), %u bytes received so far\n",
+                    sent < 0 ? 0 : sent, bytesRead, (unsigned)_currentJob.bytesReceived);
+      if (!_printer.isConnected()) break;  // printer gone, stop pushing data
     }
 
-    // 讓出 CPU 給其他任務
+    // Progress report roughly every 100KB
+    if (_currentJob.bytesReceived % (100 * 1024) < (size_t)bytesRead) {
+      Log.printf("[Print] Progress: %uKB received / %uKB sent\n",
+                    (unsigned)(_currentJob.bytesReceived / 1024),
+                    (unsigned)(_currentJob.bytesSent / 1024));
+    }
+
     yield();
   }
 }

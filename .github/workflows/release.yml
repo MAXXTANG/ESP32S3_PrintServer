@@ -1,0 +1,56 @@
+# Builds the firmware and publishes a GitHub release when a version tag (vX.Y, vX.YZ, vX.Y.Z) is pushed
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]*.[0-9]*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+
+      - name: Install PlatformIO
+        run: pip install platformio
+
+      - name: Build
+        run: |
+          # vX.XX tag -> firmware version "X.XX" (shown in the web UI and logs)
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "Building version ${VERSION}"
+          export PLATFORMIO_BUILD_FLAGS="-DFW_VERSION=\\\"${VERSION}\\\""
+          pio run -e esp32s3
+
+      - name: Collect images
+        run: |
+          mkdir dist
+          cp .pio/build/esp32s3/firmware.bin         "dist/print-server-${GITHUB_REF_NAME}-update.bin"
+          cp .pio/build/esp32s3/firmware.factory.bin "dist/print-server-${GITHUB_REF_NAME}-full.bin"
+          ls -l dist
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.bin
+          generate_release_notes: true
+          body: |
+            ESP32-S3 WiFi Print Server firmware (target: ESP32-S3 with 16 MB flash).
+
+            - `print-server-*-update.bin`: **upgrade** an already running device. Open the web UI, go to *Firmware Update* and upload this file.
+            - `print-server-*-full.bin`: **first install** (or recovery). Flash it at offset 0x0:
+
+            ```
+            esptool.py --chip esp32s3 write_flash 0x0 print-server-<version>-full.bin
+            ```

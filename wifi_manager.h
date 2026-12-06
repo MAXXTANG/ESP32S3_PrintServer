@@ -8,35 +8,40 @@
 
 enum WifiState {
   WSTATE_NONE,
-  WSTATE_AP_SETUP,   // AP 模式（設定用）
-  WSTATE_STATION     // 已連線到家用 WiFi
+  WSTATE_AP_SETUP,   // AP mode (setup)
+  WSTATE_STATION     // connected to the home WiFi
 };
 
 class WiFiManager {
 public:
   WiFiManager();
 
-  // 初始化：嘗試連線已儲存的 WiFi，失敗則進入 AP 模式
+  // Init: try the saved WiFi, fall back to AP mode on failure
   void begin();
 
-  // 主迴圈處理（自動重連）
+  // Main loop handler (auto-reconnect)
   void task();
 
-  // 設定新的 WiFi 認證並儲存
+  // Try new credentials; they are saved only if the connection succeeds
   bool setCredentials(const String& ssid, const String& password);
 
-  // 取得狀態
+  // State accessors
   WifiState getMode() const { return _mode; }
   bool isConnected() const { return WiFi.status() == WL_CONNECTED; }
   String getIP() const;
   String getSSID() const { return _ssid; }
   String getHostname() const { return _hostname; }
+
+  // Validate, store and apply a new mDNS/DHCP hostname (a-z, 0-9, '-', 1-32 chars).
+  // Returns false if the name is invalid. Sets the "changed" flag for the main loop.
+  bool setHostname(const String& name);
+  bool takeHostnameChanged() { bool c = _hostnameChanged; _hostnameChanged = false; return c; }
   int getRSSI() const { return WiFi.RSSI(); }
 
-  // 掃描可用的 WiFi 網路
+  // Scan for networks (returns a JSON array)
   String scanNetworks();
 
-  // 重啟連線
+  // Restart the connection
   void reconnect();
 
 private:
@@ -44,15 +49,19 @@ private:
   String _ssid;
   String _password;
   String _hostname;
+  volatile bool _hostnameChanged = false;
   Preferences _prefs;
 
   unsigned long _lastReconnectAttempt;
-  static const unsigned long RECONNECT_INTERVAL = 10000;  // 10 秒
+  static const unsigned long RECONNECT_INTERVAL = 10000;  // 10 seconds
 
   bool _loadCredentials();
   void _saveCredentials();
   bool _connectStation();
   void _startAP();
 };
+
+// Escape a string for embedding in a JSON string literal
+String jsonEscape(const String& in);
 
 #endif // WIFI_MANAGER_H

@@ -2,48 +2,60 @@
 #define CONFIG_H
 
 // ============================================================
-// ESP32-S3 WiFi Print Server — 設定檔
-// 適用印表機：Brother HL-1110
-// 開發板：ESP32-S3-N16R8
+// ESP32-S3 WiFi Print Server — configuration
+// Works with any USB Printer Class device
+// Target board:   ESP32-S3-N16R8
 // ============================================================
 
-// --- WiFi 預設設定 ---
-// 首次啟動時會進入 AP 模式讓你設定，這裡是備用預設值
+// --- WiFi defaults ---
+// On first boot the device starts in AP mode so you can configure WiFi.
 #define DEFAULT_WIFI_SSID     ""
 #define DEFAULT_WIFI_PASSWORD ""
 
-// --- AP 模式設定（首次設定用）---
+// --- AP mode (first-time setup) ---
 #define AP_SSID       "PrintServer-Setup"
 #define AP_PASSWORD   "12345678"
 
-// --- 列印伺服器設定 ---
-#define PRINTER_NAME       "Brother_HL1110_WiFi"
-#define RAW_SOCKET_PORT    9100    // JetDirect/AppSocket 協定埠
-#define WEB_SERVER_PORT    80      // Web 管理介面埠
-#define MDNS_HOSTNAME      "hl1110"  // 可用 hl1110.local 存取
+// --- Print server ---
+// Firmware version. Hand builds use this internal version; release builds from
+// CI override it with the git tag (-DFW_VERSION="<tag without the v>").
+#ifndef FW_VERSION
+#define FW_VERSION         "1.2.3-dev"
+#endif
+#define PRINTER_NAME       "USB_Print_Server"
+#define RAW_SOCKET_PORT    9100    // JetDirect / AppSocket port
+#define WEB_SERVER_PORT    80      // Web UI port
+#define MDNS_HOSTNAME      "print-server"  // default; reachable as print-server.local, changeable in the Web UI
 
-// --- USB Host 設定 ---
+// --- USB Host ---
 #define USB_HOST_TASK_PRIORITY    5
-#define USB_HOST_TASK_STACK_SIZE  4096
-#define PRINT_BUFFER_SIZE         (512 * 1024)  // 512KB 列印緩衝區（存在 PSRAM）
+#define USB_HOST_TASK_STACK_SIZE  8192
+#define USB_BULK_CHUNK_SIZE       4096          // bytes per USB bulk transfer
+#define PRINT_BUFFER_SIZE         (512 * 1024)  // 512KB print buffer (PSRAM)
 
-// --- 狀態 LED（可選）---
-#define LED_PIN           2       // 板載 LED（依你的板子調整）
-#define LED_WIFI_OK       1       // WiFi 已連線
-#define LED_PRINTING      2       // 列印中
-#define LED_ERROR         3       // 錯誤
+// --- Status LED (optional) ---
+// Many ESP32-S3 boards have no plain LED on GPIO2; adjust for your board.
+#define LED_PIN           2
+#define LED_WIFI_OK       1       // WiFi connected
+#define LED_PRINTING      2       // Printing
+#define LED_ERROR         3       // Error
 
-// --- OTA 更新 ---
+// --- Network debug log ---
+#define LOG_PORT          23      // plain TCP log stream: nc print-server.local 23
+
+// --- OTA updates ---
 #define OTA_HOSTNAME      "printserver"
-#define OTA_PASSWORD      ""      // 留空表示不需密碼
+#define OTA_PASSWORD      ""      // empty = no password
 
-// --- 看門狗 ---
-#define WDT_TIMEOUT_SEC   30      // 看門狗超時秒數
+// --- Watchdog ---
+#define WDT_TIMEOUT_SEC   30      // watchdog timeout in seconds
 
-// --- NVS 儲存鍵名 ---
+// --- NVS storage keys ---
 #define NVS_NAMESPACE     "printsvr"
 #define NVS_KEY_SSID      "wifi_ssid"
 #define NVS_KEY_PASS      "wifi_pass"
 #define NVS_KEY_HOSTNAME  "hostname"
+
+#include "logger.h"
 
 #endif // CONFIG_H
