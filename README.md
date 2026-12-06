@@ -230,6 +230,17 @@ Edit `config.h` to customize:
 | `OTA_PASSWORD` | `""` | OTA update password (empty = no password) |
 | `WDT_TIMEOUT_SEC` | `30` | Watchdog timeout in seconds |
 
+## Releases
+
+Pushing a tag `vX.Y.Z` (it must match `FW_VERSION` in `config.h`) builds the firmware in GitHub Actions and publishes a release with two files:
+
+- `print-server-vX.Y.Z-update.bin` — upload in the web UI (*Firmware Update*) to upgrade a running device
+- `print-server-vX.Y.Z-full.bin` — first install / recovery: `esptool.py --chip esp32s3 write_flash 0x0 <file>`
+
+```bash
+git tag v1.2.4 && git push origin v1.2.4
+```
+
 ## License
 
 MIT License — see [LICENSE](LICENSE) for details.
