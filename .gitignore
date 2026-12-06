@@ -16,3 +16,6 @@ Thumbs.db
 *.swp
 *.swo
 *~
+
+.pio/
+idf_component.yml

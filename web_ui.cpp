@@ -1,4 +1,6 @@
 #include "web_ui.h"
+#include <Update.h>
+#include <esp_task_wdt.h>
 
 WebUI::WebUI(WiFiManager& wifi, UsbPrinter& printer, PrintServer& printSvr)
   : _server(WEB_SERVER_PORT), _wifi(wifi), _printer(printer), _printSvr(printSvr) {}
@@ -9,10 +11,15 @@ void WebUI::begin() {
   _server.on("/api/wifi/scan", HTTP_GET, [this]() { _handleWifiScan(); });
   _server.on("/api/wifi/connect", HTTP_POST, [this]() { _handleWifiConnect(); });
   _server.on("/api/restart", HTTP_POST, [this]() { _handleRestart(); });
+  _server.on("/api/log", HTTP_GET, [this]() { _handleLog(); });
+  _server.on("/api/hostname", HTTP_POST, [this]() { _handleHostname(); });
+  // Firmware upload: the 2nd handler runs when the upload finished, the 3rd receives the file chunks
+  _server.on("/api/update", HTTP_POST, [this]() { _handleUpdateDone(); },
+             [this]() { _handleUpdateUpload(); });
   _server.onNotFound([this]() { _handleNotFound(); });
 
   _server.begin();
-  Serial.printf("[Web] ✓ 管理介面已啟動，埠: %d\n", WEB_SERVER_PORT);
+  Log.printf("[Web] ✓ Web UI started on port %d\n", WEB_SERVER_PORT);
 }
 
 void WebUI::task() {
@@ -29,7 +36,8 @@ void WebUI::_handleStatus() {
   String json = "{";
   json += "\"wifi\":{";
   json += "\"connected\":" + String(_wifi.isConnected() ? "true" : "false") + ",";
-  json += "\"ssid\":\"" + _wifi.getSSID() + "\",";
+  json += "\"ssid\":\"" + jsonEscape(_wifi.getSSID()) + "\",";
+  json += "\"hostname\":\"" + jsonEscape(_wifi.getHostname()) + "\",";
   json += "\"ip\":\"" + _wifi.getIP() + "\",";
   json += "\"rssi\":" + String(_wifi.getRSSI()) + ",";
   json += "\"mode\":\"" + String(_wifi.getMode() == WSTATE_STATION ? "station" : "ap") + "\"";
@@ -38,8 +46,8 @@ void WebUI::_handleStatus() {
   json += "\"printer\":{";
   json += "\"connected\":" + String(_printer.isConnected() ? "true" : "false") + ",";
   json += "\"ready\":" + String(_printer.isReady() ? "true" : "false") + ",";
-  json += "\"manufacturer\":\"" + _printer.getManufacturer() + "\",";
-  json += "\"product\":\"" + _printer.getProduct() + "\",";
+  json += "\"manufacturer\":\"" + jsonEscape(_printer.getManufacturer()) + "\",";
+  json += "\"product\":\"" + jsonEscape(_printer.getProduct()) + "\",";
   json += "\"state\":\"" + String((int)_printer.getState()) + "\"";
   json += "},";
 
@@ -47,13 +55,15 @@ void WebUI::_handleStatus() {
   json += "\"active\":" + String(job.active ? "true" : "false") + ",";
   json += "\"bytesReceived\":" + String(job.bytesReceived) + ",";
   json += "\"bytesSent\":" + String(job.bytesSent) + ",";
-  json += "\"client\":\"" + job.clientIP + "\"";
+  json += "\"client\":\"" + jsonEscape(job.clientIP) + "\"";
   json += "},";
 
   json += "\"stats\":{";
   json += "\"totalJobs\":" + String(_printSvr.getTotalJobs()) + ",";
   json += "\"totalBytes\":" + String(_printSvr.getTotalBytes()) + ",";
   json += "\"uptime\":" + String(millis() / 1000) + ",";
+  json += "\"version\":\"" FW_VERSION "\",";
+  json += "\"sketchSize\":" + String(ESP.getSketchSize()) + ",";
   json += "\"freeHeap\":" + String(ESP.getFreeHeap()) + ",";
   json += "\"freePsram\":" + String(ESP.getFreePsram());
   json += "}";
@@ -89,6 +99,92 @@ void WebUI::_handleRestart() {
   ESP.restart();
 }
 
+// Returns log text from byte offset ?since=N; X-Next holds the offset for the next poll
+void WebUI::_handleLog() {
+  uint32_t since = _server.hasArg("since") ? (uint32_t)_server.arg("since").toInt() : 0;
+  uint32_t next = 0;
+  String text = Log.read(since, next);
+  _server.sendHeader("X-Next", String(next));
+  _server.sendHeader("Cache-Control", "no-store");
+  _server.send(200, "text/plain; charset=utf-8", text);
+}
+
+void WebUI::_handleHostname() {
+  String name = _server.arg("hostname");
+  if (!_wifi.setHostname(name)) {
+    _server.send(400, "application/json",
+                 "{\"error\":\"Invalid hostname: use 1-32 letters, digits or '-'\"}");
+    return;
+  }
+  _server.send(200, "application/json",
+               "{\"success\":true,\"hostname\":\"" + jsonEscape(_wifi.getHostname()) + "\"}");
+}
+
+// Receives the uploaded firmware .bin in chunks and streams it into the OTA partition
+void WebUI::_handleUpdateUpload() {
+  HTTPUpload& up = _server.upload();
+
+  if (up.status == UPLOAD_FILE_START) {
+    _updateOk = false;
+    _updateStarted = false;
+    _updateFirstChunk = true;
+    _updateError = "";
+    Log.printf("[Update] Receiving '%s'\n", up.filename.c_str());
+
+    if (_printSvr.getCurrentJob().active) {
+      _updateError = "A print job is in progress";
+    } else if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
+      _updateError = String("Update.begin failed: ") + Update.errorString();
+    } else {
+      _updateStarted = true;
+    }
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (_updateStarted) {
+      // ESP32 firmware images always start with the magic byte 0xE9
+      bool first = _updateFirstChunk;
+      _updateFirstChunk = false;
+      if (first && up.currentSize > 0 && up.buf[0] != 0xE9) {
+        _updateError = "Not an ESP32 firmware image (bad magic byte)";
+        Update.abort();
+        _updateStarted = false;
+      } else if (Update.write(up.buf, up.currentSize) != up.currentSize) {
+        _updateError = String("Flash write failed: ") + Update.errorString();
+        Update.abort();
+        _updateStarted = false;
+      }
+    }
+    if (esp_task_wdt_status(NULL) == ESP_OK) esp_task_wdt_reset();
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (_updateStarted) {
+      if (Update.end(true)) {
+        _updateOk = true;
+        Log.printf("[Update] ✓ Success, %u bytes\n", (unsigned)up.totalSize);
+      } else {
+        _updateError = String("Update.end failed: ") + Update.errorString();
+      }
+      _updateStarted = false;
+    }
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    if (_updateStarted) Update.abort();
+    _updateStarted = false;
+    _updateError = "Upload aborted";
+  }
+}
+
+void WebUI::_handleUpdateDone() {
+  if (_updateOk) {
+    _server.send(200, "application/json", "{\"success\":true,\"message\":\"Update OK, restarting...\"}");
+    _server.client().flush();
+    delay(1000);  // let the response reach the browser before rebooting
+    ESP.restart();
+  } else {
+    if (_updateError.length() == 0) _updateError = "No file received";
+    Log.printf("[Update] ✗ %s\n", _updateError.c_str());
+    _server.send(500, "application/json",
+                 "{\"success\":false,\"error\":\"" + jsonEscape(_updateError) + "\"}");
+  }
+}
+
 void WebUI::_handleNotFound() {
   _server.send(404, "text/plain", "Not Found");
 }
@@ -96,7 +192,7 @@ void WebUI::_handleNotFound() {
 String WebUI::_generatePage() {
   String html = R"rawliteral(
 <!DOCTYPE html>
-<html lang="zh-TW">
+<html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -164,12 +260,16 @@ String WebUI::_generatePage() {
   <div class="container">
     <h1><span class="icon">&#x1F5A8;</span> WiFi Print Server</h1>
 
-    <!-- 印表機狀態 -->
+    <!-- Printer status -->
     <div class="card">
       <h2>Printer</h2>
       <div class="status-row">
         <span class="status-label">Status</span>
         <span id="prn-status" class="badge badge-red">Disconnected</span>
+      </div>
+      <div class="status-row">
+        <span class="status-label">Manufacturer</span>
+        <span id="prn-mfg" class="status-value">—</span>
       </div>
       <div class="status-row">
         <span class="status-label">Model</span>
@@ -186,7 +286,7 @@ String WebUI::_generatePage() {
       </div>
     </div>
 
-    <!-- WiFi 狀態 -->
+    <!-- WiFi status -->
     <div class="card">
       <h2>WiFi</h2>
       <div class="status-row">
@@ -216,7 +316,7 @@ String WebUI::_generatePage() {
       </div>
     </div>
 
-    <!-- 系統資訊 -->
+    <!-- System info -->
     <div class="card">
       <h2>System</h2>
       <div class="status-row">
@@ -235,12 +335,51 @@ String WebUI::_generatePage() {
         <span class="status-label">Total Jobs</span>
         <span id="sys-jobs" class="status-value">0</span>
       </div>
+      <div class="status-row">
+        <span class="status-label">Firmware</span>
+        <span id="sys-version" class="status-value">—</span>
+      </div>
       <div class="btn-row">
         <button class="btn btn-danger btn-sm" onclick="restart()">Restart Device</button>
       </div>
     </div>
 
-    <!-- Mac 設定指引 -->
+    <!-- Settings -->
+    <div class="card">
+      <h2>Settings</h2>
+      <div class="wifi-form">
+        <label class="status-label" for="host-input">Hostname (reachable as <span id="host-preview">—</span>.local)</label>
+        <input type="text" id="host-input" maxlength="32" placeholder="print-server"
+               style="margin-top:6px" autocapitalize="none" spellcheck="false">
+        <button class="btn btn-primary" onclick="saveHostname()">Save Hostname</button>
+      </div>
+    </div>
+
+    <!-- Debug log -->
+    <div class="card">
+      <h2>Debug Log</h2>
+      <pre id="log-box" style="background:#0f172a; border:1px solid #475569; border-radius:8px;
+           padding:10px; height:220px; overflow:auto; font-size:0.75rem; white-space:pre-wrap;
+           word-break:break-all;">Loading...</pre>
+      <div class="btn-row">
+        <button class="btn btn-primary btn-sm" onclick="toggleLog()" id="log-toggle">Pause</button>
+        <button class="btn btn-primary btn-sm" onclick="clearLogView()">Clear view</button>
+      </div>
+      <p class="status-label" style="margin-top:8px;">Also available as a raw stream: <code>nc <span id="log-host">print-server</span>.local 23</code></p>
+    </div>
+
+    <!-- Firmware update -->
+    <div class="card">
+      <h2>Firmware Update</h2>
+      <div class="wifi-form">
+        <input type="file" id="fw-file" accept=".bin">
+        <button class="btn btn-primary" id="fw-btn" onclick="uploadFirmware()">Upload &amp; Install</button>
+        <div class="progress-bar"><div id="fw-progress" class="progress-fill" style="width:0%"></div></div>
+        <p id="fw-msg" class="status-label" style="margin-top:8px;"></p>
+      </div>
+    </div>
+
+    <!-- Mac setup guide -->
     <div class="card">
       <h2>Mac Setup Guide</h2>
       <div style="color:#94a3b8; font-size:0.9rem; line-height:1.6;">
@@ -248,11 +387,11 @@ String WebUI::_generatePage() {
         <p>2. Click <b>Add Printer</b></p>
         <p>3. Select <b>IP</b> tab</p>
         <p>4. Protocol: <b>HP Jetdirect - Socket</b></p>
-        <p>5. Address: <b><span id="setup-addr">—</span></b></p>
+        <p>5. Address: <b><span id="setup-addr">—</span></b> (or <b><span id="setup-host">—</span>.local</b>)</p>
         <p>6. Queue: leave empty</p>
-        <p>7. Name: <b>Brother HL-1110 WiFi</b></p>
-        <p>8. Use/Driver: <b>Select Software</b> &rarr; search <b>Brother HL-1110</b></p>
-        <p style="margin-top:8px; color:#fde68a;">If "Brother HL-1110" is not listed, download the driver from Brother's website first.</p>
+        <p>7. Name: anything you like, e.g. <b>Network Printer</b></p>
+        <p>8. Use/Driver: <b>Select Software</b> &rarr; pick the driver for your printer model</p>
+        <p style="margin-top:8px; color:#fde68a;">If your model is not listed, install the driver from the printer manufacturer's website first.</p>
       </div>
     </div>
 
@@ -278,6 +417,8 @@ String WebUI::_generatePage() {
             ps.textContent = 'Disconnected';
             ps.className = 'badge badge-red';
           }
+          document.getElementById('prn-mfg').textContent =
+            d.printer.manufacturer || '—';
           document.getElementById('prn-model').textContent =
             d.printer.product || '—';
 
@@ -322,6 +463,14 @@ String WebUI::_generatePage() {
           document.getElementById('sys-psram').textContent =
             (d.stats.freePsram / 1024).toFixed(0) + ' KB';
           document.getElementById('sys-jobs').textContent = d.stats.totalJobs;
+          document.getElementById('sys-version').textContent = 'v' + d.stats.version;
+
+          // Hostname (don't overwrite the field while the user is typing)
+          document.getElementById('host-preview').textContent = d.wifi.hostname;
+          document.getElementById('setup-host').textContent = d.wifi.hostname;
+          document.getElementById('log-host').textContent = d.wifi.hostname;
+          const hi = document.getElementById('host-input');
+          if (document.activeElement !== hi && !hi.dataset.dirty) hi.value = d.wifi.hostname;
         })
         .catch(e => console.error('Status fetch error:', e));
     }
@@ -341,7 +490,8 @@ String WebUI::_generatePage() {
                               (n.secure ? ' 🔒' : '');
             sel.appendChild(opt);
           });
-        });
+        })
+        .catch(() => { sel.innerHTML = '<option value="">Scan failed</option>'; });
     }
 
     function connectWifi() {
@@ -366,8 +516,103 @@ String WebUI::_generatePage() {
         } else {
           alert('Connection failed. Check password and try again.');
         }
-      });
+      })
+      .catch(() => alert('Lost contact with the device. If it joined your network, find its new IP address on your router or try http://' + (document.getElementById('host-input').value || 'print-server') + '.local'));
     }
+
+    document.addEventListener('input', e => {
+      if (e.target.id === 'host-input') e.target.dataset.dirty = '1';
+    });
+
+    function saveHostname() {
+      const hi = document.getElementById('host-input');
+      fetch('/api/hostname', {
+        method: 'POST',
+        headers: {'Content-Type':'application/x-www-form-urlencoded'},
+        body: 'hostname=' + encodeURIComponent(hi.value)
+      })
+      .then(r => r.json())
+      .then(d => {
+        if (d.success) {
+          delete hi.dataset.dirty;
+          hi.value = d.hostname;
+          alert('Hostname saved. The device is now reachable as ' + d.hostname + '.local\n' +
+                '(The router may keep the old DHCP name until the next restart.)');
+        } else {
+          alert(d.error || 'Failed to save hostname');
+        }
+      })
+      .catch(() => alert('Request failed'));
+    }
+
+    function uploadFirmware() {
+      const f = document.getElementById('fw-file').files[0];
+      const msg = document.getElementById('fw-msg');
+      const bar = document.getElementById('fw-progress');
+      if (!f) { msg.textContent = 'Choose a firmware .bin file first.'; return; }
+      if (!confirm('Install ' + f.name + ' (' + (f.size/1024).toFixed(0) + ' KB)? The device will restart.')) return;
+
+      document.getElementById('fw-btn').disabled = true;
+      const fd = new FormData();
+      fd.append('firmware', f, f.name);
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/update');
+      xhr.upload.onprogress = e => {
+        if (e.lengthComputable) {
+          bar.style.width = (100 * e.loaded / e.total).toFixed(0) + '%';
+          msg.textContent = 'Uploading... ' + (100 * e.loaded / e.total).toFixed(0) + '%';
+        }
+      };
+      xhr.onload = () => {
+        let d = {};
+        try { d = JSON.parse(xhr.responseText); } catch (e) {}
+        if (xhr.status === 200 && d.success) {
+          msg.textContent = 'Update installed. Restarting, page reloads in 15 seconds...';
+          setTimeout(() => location.reload(), 15000);
+        } else {
+          msg.textContent = 'Update failed: ' + (d.error || ('HTTP ' + xhr.status));
+          document.getElementById('fw-btn').disabled = false;
+        }
+      };
+      xhr.onerror = () => {
+        if (bar.style.width === '100%') {
+          // Everything was sent; the device most likely rebooted before answering
+          msg.textContent = 'Upload complete, device is restarting. Page reloads in 15 seconds...';
+          setTimeout(() => location.reload(), 15000);
+          return;
+        }
+        msg.textContent = 'Upload failed (connection lost).';
+        document.getElementById('fw-btn').disabled = false;
+      };
+      xhr.send(fd);
+    }
+
+    let logNext = 0, logPaused = false;
+    function pollLog() {
+      if (logPaused) return;
+      fetch('/api/log?since=' + logNext).then(r => {
+        const nx = parseInt(r.headers.get('X-Next') || '0');
+        return r.text().then(t => ({t, nx}));
+      }).then(({t, nx}) => {
+        const box = document.getElementById('log-box');
+        if (nx < logNext) box.textContent = '';  // device rebooted
+        if (box.textContent === 'Loading...') box.textContent = '';
+        if (t.length) {
+          const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 20;
+          box.textContent += t;
+          if (box.textContent.length > 60000) box.textContent = box.textContent.slice(-40000);
+          if (stick) box.scrollTop = box.scrollHeight;
+        }
+        logNext = nx;
+      }).catch(() => {});
+    }
+    function toggleLog() {
+      logPaused = !logPaused;
+      document.getElementById('log-toggle').textContent = logPaused ? 'Resume' : 'Pause';
+    }
+    function clearLogView() { document.getElementById('log-box').textContent = ''; }
+    pollLog();
+    setInterval(pollLog, 1500);
 
     function restart() {
       if (confirm('Restart the print server?')) {
@@ -377,7 +622,7 @@ String WebUI::_generatePage() {
       }
     }
 
-    // 每 2 秒更新狀態
+    // Refresh status every 2 seconds
     updateStatus();
     setInterval(updateStatus, 2000);
   </script>

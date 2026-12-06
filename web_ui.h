@@ -21,15 +21,24 @@ private:
   UsbPrinter& _printer;
   PrintServer& _printSvr;
 
-  // 路由處理
+  // Route handlers
   void _handleRoot();
   void _handleStatus();
   void _handleWifiScan();
   void _handleWifiConnect();
   void _handleRestart();
+  void _handleHostname();
+  void _handleLog();
+  void _handleUpdateDone();
+  void _handleUpdateUpload();
+
+  bool _updateOk = false;
+  bool _updateStarted = false;
+  bool _updateFirstChunk = true;
+  String _updateError;
   void _handleNotFound();
 
-  // 生成 HTML
+  // Build the HTML page
   String _generatePage();
 };
 
